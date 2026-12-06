@@ -369,6 +369,7 @@
     <Compile Include="ImageFormat\PSD\Thumbnail.cs" />
     <Compile Include="ImageFormat\PSD\Utilities.cs" />
     <Compile Include="ImageFormat\WindowsMediaPhoto.cs" />
+    <Compile Include="ImageFormat\WebP.cs" />
     <Compile Include="ImageHeaderParser.cs" />
     <Compile Include="ImageLoader.cs" />
     <Compile Include="iTextSharp\iTextSharp\awt\geom\AffineTransform.cs" />

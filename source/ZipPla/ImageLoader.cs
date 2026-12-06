@@ -22,7 +22,7 @@ namespace ZipPla
         private static readonly string[] defaultSupportExtensions = new string[]
             { "bmp", "gif", "jpg", "jpeg", "png", "apng", "exf", "tif", "tiff", "ico", "emf", "wmf" };
         private static readonly string[] individualSupportExtensions = (new string[]
-            { "psd", "dds", "tga" }).Concat(WindowsMediaPhoto.SupportExtensionsInLowerWithoutPeriod).ToArray();//, "xcf", "webp" };
+            { "psd", "dds", "tga", WebP.ExtensionInLowerWithoutPeriod }).Concat(WindowsMediaPhoto.SupportExtensionsInLowerWithoutPeriod).ToArray();//, "xcf" };
         private static readonly string[] thumbnailSupportImageExtensions = new string[]
             { "pdn" };
         private static readonly string[] thumbnailSupportOtherExtensionsExpectTag = new string[]
@@ -38,6 +38,7 @@ namespace ZipPla
         private static string[] supportsImageAtLeastThumbnailReadingExtensionWithPeriodInLowerCase, supportsAtLeastThumbnailReadingExtensionWithPeriodInLowerCase;
         //public static readonly string SupportedFileFilter;
         private static ConcurrentDictionary<string, string> susieSupportsExtensionWithoutPeriodInLowerCaseToSpiName;
+        private static string webpSpiPath;
         static ImageLoader()
         {
             defaultSupportPathRegex = new Regex(@"\.(?:" + string.Join("|", defaultSupportExtensions) + ")$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
@@ -134,6 +135,8 @@ namespace ZipPla
         private static ConcurrentDictionary<string, string> GetSusieSupports(IEnumerable<string> notRequired, bool allowUntested, bool searchInstallationFolder)
         {
             var result = GetSusieSupports(allowUntested, searchInstallationFolder);
+            // WebP は WIC で読めない環境向けのフォールバックとして Susie プラグインのパスを保持しておく
+            webpSpiPath = result.TryGetValue(WebP.ExtensionInLowerWithoutPeriod, out var webpSpi) ? webpSpi : null;
             foreach (var key in result.Keys.ToArray())
             {
                 if (notRequired.Contains(key)) result.TryRemove(key, out var dummy);
@@ -499,6 +502,12 @@ namespace ZipPla
                             }
 #endif
                         }
+                    case ".webp":
+                        {
+                            var result = LoadWebP(File.ReadAllBytes(filePath), filePath, out needToRefresh);
+                            imageInfo = GetImageInfo(result);
+                            return result;
+                        }
                     case ".dds":
                     case ".tga":
                         needToRefresh = false;
@@ -605,6 +614,12 @@ namespace ZipPla
                                 }
                             }
                         }
+                    case ".webp":
+                        {
+                            var result = LoadWebP(WebP.ReadAllBytes(stream), filePathForGetFileType, out var dummyNeedToRefresh);
+                            imageInfo = GetImageInfo(result);
+                            return result;
+                        }
                     case ".dds":
                     case ".tga":
                         if (stream.CanSeek)
@@ -677,6 +692,52 @@ namespace ZipPla
                 }
                 throw new NotSupportedException();
             }
+        }
+
+        /// <summary>
+        /// WebP を読み込む。WIC（Windows 標準の WebP コーデック）→ Susie プラグイン → ffmpeg の順に試す。
+        /// </summary>
+        private static Bitmap LoadWebP(byte[] data, string filePathForSusie, out bool needToRefresh)
+        {
+            needToRefresh = false;
+            Exception wicError;
+            try
+            {
+                return WebP.Load(data);
+            }
+            catch (Exception e)
+            {
+                wicError = e;
+            }
+
+            if (susieSupportsExtensionWithoutPeriodInLowerCaseToSpiName == null) SusieReset();
+            var spiPath = webpSpiPath;
+            if (spiPath != null)
+            {
+                try
+                {
+                    using (var susie = new garu.Util.Susie(spiPath))
+                    {
+                        var result = susie.GetPicture(filePathForSusie, data);
+                        if (result != null)
+                        {
+                            needToRefresh = true;
+                            return (Bitmap)result;
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            if (MovieThumbnailLoader.ffmpegExists())
+            {
+                using (var ms = new MemoryStream(data, writable: false))
+                {
+                    return MovieThumbnailLoader.GetImageByFfmpeg(ms);
+                }
+            }
+
+            throw new NotSupportedException("WebP could not be decoded. Install \"WebP Image Extensions\" from Microsoft Store, or put a Susie plugin / ffmpeg.exe.", wicError);
         }
 
         public static Bitmap GetFullBitmap(Stream stream, string filePathForGetFileType, bool animation = false)
