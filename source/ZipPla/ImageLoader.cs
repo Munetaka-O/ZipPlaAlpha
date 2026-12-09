@@ -22,7 +22,8 @@ namespace ZipPla
         private static readonly string[] defaultSupportExtensions = new string[]
             { "bmp", "gif", "jpg", "jpeg", "png", "apng", "exf", "tif", "tiff", "ico", "emf", "wmf" };
         private static readonly string[] individualSupportExtensions = (new string[]
-            { "psd", "dds", "tga" }).Concat(WindowsMediaPhoto.SupportExtensionsInLowerWithoutPeriod).ToArray();//, "xcf", "webp" };
+            { "psd", "dds", "tga" }).Concat(WindowsMediaPhoto.SupportExtensionsInLowerWithoutPeriod).ToArray();//, "xcf" };
+        // webp は WIC コーデックの有無で対応可否が変わるため individualSupportExtensions には含めず、SusieReset で判定する
         private static readonly string[] thumbnailSupportImageExtensions = new string[]
             { "pdn" };
         private static readonly string[] thumbnailSupportOtherExtensionsExpectTag = new string[]
@@ -38,6 +39,8 @@ namespace ZipPla
         private static string[] supportsImageAtLeastThumbnailReadingExtensionWithPeriodInLowerCase, supportsAtLeastThumbnailReadingExtensionWithPeriodInLowerCase;
         //public static readonly string SupportedFileFilter;
         private static ConcurrentDictionary<string, string> susieSupportsExtensionWithoutPeriodInLowerCaseToSpiName;
+        private static string webpSpiPath;
+        private static string[] nativeSupports;
         static ImageLoader()
         {
             defaultSupportPathRegex = new Regex(@"\.(?:" + string.Join("|", defaultSupportExtensions) + ")$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
@@ -82,9 +85,15 @@ namespace ZipPla
             else
             */
             {
-                susieSupportsExtensionWithoutPeriodInLowerCaseToSpiName = GetSusieSupports(supportsFullReadingWithoutSusieFfmpeg, allowUntested, searchInstallationFolder);
+                // WIC で WebP を読める場合は webp を本体対応扱いにし、Susie の対応表からは外す（LoadWebP 内でフォールバックとして使う）
+                // 読めない場合は従来通り Susie プラグイン / ffmpeg の有無で対応可否が決まる
+                var natives = WebP.IsCodecAvailable ?
+                    supportsFullReadingWithoutSusieFfmpeg.Concat(new[] { WebP.ExtensionInLowerWithoutPeriod }).ToArray() :
+                    supportsFullReadingWithoutSusieFfmpeg;
+                susieSupportsExtensionWithoutPeriodInLowerCaseToSpiName = GetSusieSupports(natives, allowUntested, searchInstallationFolder);
+                nativeSupports = natives;
             }
-            var list = supportsFullReadingWithoutSusieFfmpeg.Concat(susieSupportsExtensionWithoutPeriodInLowerCaseToSpiName.Keys);
+            var list = nativeSupports.Concat(susieSupportsExtensionWithoutPeriodInLowerCaseToSpiName.Keys);
             
             supportsFullReadingWithoutFfmpeg = list.ToArray();
             supportsFullReadingStringWithoutFfmpeg = "*." + string.Join(";*.", supportsFullReadingWithoutFfmpeg);
@@ -123,7 +132,8 @@ namespace ZipPla
                 var ext = Path.GetExtension(path);
                 if (string.IsNullOrEmpty(ext)) return false;
                 ext = ext.Substring(1).ToLower();
-                return defaultSupportExtensions.Contains(ext) || individualSupportExtensions.Contains(ext);
+                return defaultSupportExtensions.Contains(ext) || individualSupportExtensions.Contains(ext) ||
+                    ext == WebP.ExtensionInLowerWithoutPeriod && WebP.IsCodecAvailable;
             }
             catch
             {
@@ -134,6 +144,8 @@ namespace ZipPla
         private static ConcurrentDictionary<string, string> GetSusieSupports(IEnumerable<string> notRequired, bool allowUntested, bool searchInstallationFolder)
         {
             var result = GetSusieSupports(allowUntested, searchInstallationFolder);
+            // WebP は WIC で読めない環境向けのフォールバックとして Susie プラグインのパスを保持しておく
+            webpSpiPath = result.TryGetValue(WebP.ExtensionInLowerWithoutPeriod, out var webpSpi) ? webpSpi : null;
             foreach (var key in result.Keys.ToArray())
             {
                 if (notRequired.Contains(key)) result.TryRemove(key, out var dummy);
@@ -499,6 +511,21 @@ namespace ZipPla
                             }
 #endif
                         }
+                    case ".webp":
+                        {
+                            if (susieSupportsExtensionWithoutPeriodInLowerCaseToSpiName == null) SusieReset();
+                            if (!WebP.IsCodecAvailable && webpSpiPath == null && MovieThumbnailLoader.ffmpegExists())
+                            {
+                                // ffmpeg しか使えない環境ではファイル全体をメモリに読まず直接渡す（従来と同じ経路）
+                                needToRefresh = false;
+                                var ffmpegResult = MovieThumbnailLoader.GetImageByFfmpeg(filePath);
+                                imageInfo = GetImageInfo(ffmpegResult);
+                                return ffmpegResult;
+                            }
+                            var result = LoadWebP(File.ReadAllBytes(filePath), filePath, out needToRefresh);
+                            imageInfo = GetImageInfo(result);
+                            return result;
+                        }
                     case ".dds":
                     case ".tga":
                         needToRefresh = false;
@@ -605,6 +632,12 @@ namespace ZipPla
                                 }
                             }
                         }
+                    case ".webp":
+                        {
+                            var result = LoadWebP(WebP.ReadAllBytes(stream), filePathForGetFileType, out var dummyNeedToRefresh);
+                            imageInfo = GetImageInfo(result);
+                            return result;
+                        }
                     case ".dds":
                     case ".tga":
                         if (stream.CanSeek)
@@ -677,6 +710,52 @@ namespace ZipPla
                 }
                 throw new NotSupportedException();
             }
+        }
+
+        /// <summary>
+        /// WebP を読み込む。WIC（Windows 標準の WebP コーデック）→ Susie プラグイン → ffmpeg の順に試す。
+        /// </summary>
+        private static Bitmap LoadWebP(byte[] data, string filePathForSusie, out bool needToRefresh)
+        {
+            needToRefresh = false;
+            Exception wicError;
+            try
+            {
+                return WebP.Load(data);
+            }
+            catch (Exception e)
+            {
+                wicError = e;
+            }
+
+            if (susieSupportsExtensionWithoutPeriodInLowerCaseToSpiName == null) SusieReset();
+            var spiPath = webpSpiPath;
+            if (spiPath != null)
+            {
+                try
+                {
+                    using (var susie = new garu.Util.Susie(spiPath))
+                    {
+                        var result = susie.GetPicture(filePathForSusie, data);
+                        if (result != null)
+                        {
+                            needToRefresh = true;
+                            return (Bitmap)result;
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            if (MovieThumbnailLoader.ffmpegExists())
+            {
+                using (var ms = new MemoryStream(data, writable: false))
+                {
+                    return MovieThumbnailLoader.GetImageByFfmpeg(ms);
+                }
+            }
+
+            throw new NotSupportedException("WebP could not be decoded. Install \"WebP Image Extensions\" from Microsoft Store, or put a Susie plugin / ffmpeg.exe.", wicError);
         }
 
         public static Bitmap GetFullBitmap(Stream stream, string filePathForGetFileType, bool animation = false)
