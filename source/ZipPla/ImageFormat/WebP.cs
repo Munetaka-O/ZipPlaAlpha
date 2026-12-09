@@ -10,23 +10,42 @@ namespace ZipPla
     /// Windows Imaging Component (WIC) を利用した WebP デコーダ。
     /// Windows 10 1809 以降に標準搭載される「WebP 画像拡張機能」のコーデックを使用する。
     /// コーデックが存在しない場合は NotSupportedException を投げる。
+    /// 形式の判別は WIC に任せるため、拡張子が .webp でも中身が JPEG/PNG 等であれば読み込める。
     /// アニメーション WebP は先頭フレームのみを返す。
     /// </summary>
     public static class WebP
     {
         public const string ExtensionInLowerWithoutPeriod = "webp";
 
-        /// <summary>RIFF....WEBP のシグネチャを持つか</summary>
-        public static bool HasSignature(byte[] data)
+        // 1x1 ロスレス WebP（コーデック有無の判定用）
+        private static readonly byte[] probeImage = new byte[]
         {
-            return data != null && data.Length >= 12 &&
-                data[0] == 'R' && data[1] == 'I' && data[2] == 'F' && data[3] == 'F' &&
-                data[8] == 'W' && data[9] == 'E' && data[10] == 'B' && data[11] == 'P';
-        }
+            0x52, 0x49, 0x46, 0x46, 0x1C, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x4C,
+            0x0F, 0x00, 0x00, 0x00, 0x2F, 0x00, 0x00, 0x00, 0x00, 0x07, 0x10, 0xFD, 0x8F, 0xFE, 0x07, 0x22,
+            0xA2, 0xFF, 0x01, 0x00
+        };
+
+        private static readonly Lazy<bool> isCodecAvailable = new Lazy<bool>(() =>
+        {
+            try
+            {
+                using (var bmp = Load(probeImage))
+                {
+                    return bmp != null && bmp.Width == 1 && bmp.Height == 1;
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        });
+
+        /// <summary>WIC で WebP をデコードできる環境か（初回のみ判定し、結果を保持する）</summary>
+        public static bool IsCodecAvailable => isCodecAvailable.Value;
 
         public static Bitmap Load(byte[] data)
         {
-            if (!HasSignature(data)) throw new NotSupportedException("Not WebP data");
+            if (data == null || data.Length == 0) throw new NotSupportedException("Empty data");
             try
             {
                 using (var ms = new MemoryStream(data, writable: false))

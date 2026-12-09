@@ -22,7 +22,8 @@ namespace ZipPla
         private static readonly string[] defaultSupportExtensions = new string[]
             { "bmp", "gif", "jpg", "jpeg", "png", "apng", "exf", "tif", "tiff", "ico", "emf", "wmf" };
         private static readonly string[] individualSupportExtensions = (new string[]
-            { "psd", "dds", "tga", WebP.ExtensionInLowerWithoutPeriod }).Concat(WindowsMediaPhoto.SupportExtensionsInLowerWithoutPeriod).ToArray();//, "xcf" };
+            { "psd", "dds", "tga" }).Concat(WindowsMediaPhoto.SupportExtensionsInLowerWithoutPeriod).ToArray();//, "xcf" };
+        // webp は WIC コーデックの有無で対応可否が変わるため individualSupportExtensions には含めず、SusieReset で判定する
         private static readonly string[] thumbnailSupportImageExtensions = new string[]
             { "pdn" };
         private static readonly string[] thumbnailSupportOtherExtensionsExpectTag = new string[]
@@ -39,6 +40,7 @@ namespace ZipPla
         //public static readonly string SupportedFileFilter;
         private static ConcurrentDictionary<string, string> susieSupportsExtensionWithoutPeriodInLowerCaseToSpiName;
         private static string webpSpiPath;
+        private static string[] nativeSupports;
         static ImageLoader()
         {
             defaultSupportPathRegex = new Regex(@"\.(?:" + string.Join("|", defaultSupportExtensions) + ")$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
@@ -83,9 +85,15 @@ namespace ZipPla
             else
             */
             {
-                susieSupportsExtensionWithoutPeriodInLowerCaseToSpiName = GetSusieSupports(supportsFullReadingWithoutSusieFfmpeg, allowUntested, searchInstallationFolder);
+                // WIC で WebP を読める場合は webp を本体対応扱いにし、Susie の対応表からは外す（LoadWebP 内でフォールバックとして使う）
+                // 読めない場合は従来通り Susie プラグイン / ffmpeg の有無で対応可否が決まる
+                var natives = WebP.IsCodecAvailable ?
+                    supportsFullReadingWithoutSusieFfmpeg.Concat(new[] { WebP.ExtensionInLowerWithoutPeriod }).ToArray() :
+                    supportsFullReadingWithoutSusieFfmpeg;
+                susieSupportsExtensionWithoutPeriodInLowerCaseToSpiName = GetSusieSupports(natives, allowUntested, searchInstallationFolder);
+                nativeSupports = natives;
             }
-            var list = supportsFullReadingWithoutSusieFfmpeg.Concat(susieSupportsExtensionWithoutPeriodInLowerCaseToSpiName.Keys);
+            var list = nativeSupports.Concat(susieSupportsExtensionWithoutPeriodInLowerCaseToSpiName.Keys);
             
             supportsFullReadingWithoutFfmpeg = list.ToArray();
             supportsFullReadingStringWithoutFfmpeg = "*." + string.Join(";*.", supportsFullReadingWithoutFfmpeg);
@@ -124,7 +132,8 @@ namespace ZipPla
                 var ext = Path.GetExtension(path);
                 if (string.IsNullOrEmpty(ext)) return false;
                 ext = ext.Substring(1).ToLower();
-                return defaultSupportExtensions.Contains(ext) || individualSupportExtensions.Contains(ext);
+                return defaultSupportExtensions.Contains(ext) || individualSupportExtensions.Contains(ext) ||
+                    ext == WebP.ExtensionInLowerWithoutPeriod && WebP.IsCodecAvailable;
             }
             catch
             {
@@ -504,6 +513,15 @@ namespace ZipPla
                         }
                     case ".webp":
                         {
+                            if (susieSupportsExtensionWithoutPeriodInLowerCaseToSpiName == null) SusieReset();
+                            if (!WebP.IsCodecAvailable && webpSpiPath == null && MovieThumbnailLoader.ffmpegExists())
+                            {
+                                // ffmpeg しか使えない環境ではファイル全体をメモリに読まず直接渡す（従来と同じ経路）
+                                needToRefresh = false;
+                                var ffmpegResult = MovieThumbnailLoader.GetImageByFfmpeg(filePath);
+                                imageInfo = GetImageInfo(ffmpegResult);
+                                return ffmpegResult;
+                            }
                             var result = LoadWebP(File.ReadAllBytes(filePath), filePath, out needToRefresh);
                             imageInfo = GetImageInfo(result);
                             return result;
